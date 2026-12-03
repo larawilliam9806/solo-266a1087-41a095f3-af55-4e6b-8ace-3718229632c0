@@ -7,16 +7,31 @@ services:
       - "${JOINLOG_PORT:-8000}:8000"
     environment:
       JOINLOG_DATA_DIR: /data
+      # Two independent working volumes: uploads and per-run temp data land
+      # on whichever is currently active; the operator switches between them
+      # on the web page before maintenance.
+      JOINLOG_WORK_VOLUMES: /data/work-a:/data/work-b
+      # Published results live on a separate, always-mounted volume, so
+      # downloads keep working even when a working volume is being unmounted.
+      JOINLOG_RESULTS_DIR: /data/results
+      JOINLOG_VOLUME_STATE: /data/results/.volume-state.json
       PORT: "8000"
       # Threads serve uploads/status; one join runs at a time in a worker.
       GUNICORN_WORKERS: "1"
     volumes:
-      - joinlog-data:/data
+      - joinlog-work-a:/data/work-a
+      - joinlog-work-b:/data/work-b
+      - joinlog-results:/data/results
     tmpfs:
       # Container /tmp is only used by Werkzeug for oversized form parts;
-      # the run's own temp data lives on the joinlog-data volume.
+      # the run's own temp data lives on the active working volume.
       - /tmp:size=64m
     restart: unless-stopped
 
 volumes:
-  joinlog-data:
+  joinlog-work-a:
+    name: joinlog-work-a
+  joinlog-work-b:
+    name: joinlog-work-b
+  joinlog-results:
+    name: joinlog-results

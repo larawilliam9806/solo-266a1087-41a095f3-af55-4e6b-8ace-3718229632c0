@@ -11,7 +11,48 @@ docker compose up --build
 # 浏览器打开 http://localhost:8000
 ```
 
-数据（发布的结果 + 元数据）保存在命名卷 `joinlog-data` 的 `/data` 下。
+容器挂载三块**互相独立**的命名卷：
+
+| 卷 | 挂载点 | 用途 |
+| --- | --- | --- |
+| `joinlog-work-a` | `/data/work-a` | 工作卷1：上传原件 + 每次查询的暂存（runs/） |
+| `joinlog-work-b` | `/data/work-b` | 工作卷2（备用）：同上 |
+| `joinlog-results` | `/data/results` | 结果卷：已发布结果与切换状态，始终挂载 |
+
+## 检修前的工作卷切换
+
+首页“工作卷（检修切换）”卡片展示两块工作卷的状态：
+
+* **接收新查询（当前）**：新受理查询的上传原件与暂存都写入本卷；
+* **等待读写结束（draining）**：已不是活动卷，但仍有切换前受理的任务可能在
+  读写它——即使卷上暂时看不到文件也会显示等待；
+* **可卸载（safe）**：在途任务全部结束，且 `runs/` 暂存已全部清理；
+* **残留暂存（residual）**：读写已结束但暂存目录清理失败（如进程崩溃），
+  页面列出残留目录与占用字节，需人工处理，暂不能卸载；
+* **不可用（unavailable）**：挂载点缺失、只读、无空间等，并给出具体原因。
+
+切换语义与保证：
+
+1. 点击“切换到备用工作卷”只改变**新查询**的落点；切换前已受理的上传和查询
+   继续绑定在原卷执行，**无需重传**。
+2. 切换时会重新探测备用卷；备用卷不可用时页面说明原因（HTTP 409），继续用
+   原卷接收新查询，活动卷不变。
+3. 切换决定写入结果卷上的 `.volume-state.json`，**重启后沿用**；若重启时持久
+   化的活动卷已不可用，自动回退到第一个可用卷并在页面给出提示。
+4. 一次仍只运行一个查询；已发布结果在独立结果卷上，工作卷卸载期间照常下载。
+
+### 验收：只挂备用工作卷也能查询
+
+页面确认旧卷显示“可卸载”后，停掉服务并改用验收 compose（只挂备用工作卷与
+结果卷，模拟旧卷已卸载检修）：
+
+```bash
+docker compose down
+docker compose -f docker-compose.standby-only.yml up -d
+```
+
+重启后切换决定仍指向备用卷，历史结果可下载，新查询正常受理并在完成后清理
+暂存。
 
 ## 页面功能
 
@@ -67,4 +108,22 @@ req-0002,,,
 pip install -r requirements.txt
 python -m pytest -q
 python app.py            # 监听 8000，数据目录由 JOINLOG_DATA_DIR 指定（默认 /data）
+```
+
+不设置 `JOINLOG_WORK_VOLUMES` 时退化为单工作卷布局（自动在
+`JOINLOG_DATA_DIR/runs` 下建暂存目录），页面隐藏切换入口。多卷布局通过环境
+变量配置（路径用系统路径分隔符分隔，Linux 下为 `:`）：
+
+```bash
+JOINLOG_WORK_VOLUMES=/data/work-a:/data/work-b \
+JOINLOG_RESULTS_DIR=/data/results \
+JOINLOG_VOLUME_STATE=/data/results/.volume-state.json \
+python app.py
+```
+
+端到端自测会启动真实 HTTP 服务，覆盖“上传途中切换”“备用卷不可用被拒绝”
+“卸掉旧卷后重启再查”等场景，全部数据放在临时目录并自动清理：
+
+```bash
+python scripts/e2e_volume_switch.py
 ```

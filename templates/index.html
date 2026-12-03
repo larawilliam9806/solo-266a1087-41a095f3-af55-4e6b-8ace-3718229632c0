@@ -1,6 +1,55 @@
 {% extends "base.html" %}
 {% block content %}
   {% if error %}<div class="flash error"><strong>未能开始查询。</strong> {{ error }}</div>{% endif %}
+  {% if volume_message %}
+    <div class="flash {{ 'ok' if volume_message_ok else 'error' }}">
+      <strong>工作卷切换：</strong>{{ volume_message }}
+    </div>
+  {% endif %}
+  {% if volumes.notice %}<div class="flash warn">{{ volumes.notice }}</div>{% endif %}
+
+  <section class="card" id="volumes">
+    <h2>工作卷（检修切换）</h2>
+    <p class="muted hint">切换后受理的新查询，上传原件与查询暂存都写到新卷；切换前已受理的上传和查询在原卷继续，无需重传。</p>
+    <div id="volume-list">
+      {% for v in volumes.volumes %}
+        <div class="volume {{ v.state }}" data-volume="{{ v.name }}">
+          <div class="volume-head">
+            <strong>{{ v.label }}</strong>
+            <span class="state state-{{ v.state }}">{{ v.state_text }}</span>
+          </div>
+          <ul class="volume-meta">
+            <li>挂载点：<code>{{ v.root }}</code></li>
+            {% if v.available %}
+              <li>在途查询数：{{ v.bound }}</li>
+              {% if v.active %}
+                <li>新查询当前写入本卷。</li>
+              {% elif v.state == 'draining' %}
+                <li>仍有 {{ v.bound }} 个已受理任务可能读写本卷，即使暂时看不到文件也请等待。</li>
+              {% elif v.state == 'residual' %}
+                <li class="danger">读写已结束，但仍有 {{ v.leftover_dirs }} 个暂存目录（{{ v.leftover_human }}）未清理，暂不能卸载。</li>
+              {% elif v.state == 'safe' %}
+                <li>读写结束且查询暂存已全部清理，可以安全卸载。</li>
+              {% endif %}
+            {% else %}
+              <li class="danger">不可用：{{ v.reason }}。新查询不会写入本卷。</li>
+            {% endif %}
+          </ul>
+        </div>
+      {% endfor %}
+    </div>
+    {% if volumes.volumes | length > 1 %}
+    <form method="post" action="{{ url_for('switch_volume') }}" id="switch-form">
+      {% for v in volumes.volumes if not v.active %}
+        <input type="hidden" name="target" value="{{ v.name }}">
+      {% endfor %}
+      <button type="submit" id="switch-submit">切换到备用工作卷</button>
+      <span class="hint">若备用卷不可用，会说明原因并继续用原卷接收新查询；重启后沿用本次切换决定。</span>
+    </form>
+    {% else %}
+    <p class="muted hint">当前只配置了一个工作卷（未设置 JOINLOG_WORK_VOLUMES），不支持在线切换。</p>
+    {% endif %}
+  </section>
 
   <section class="card">
     <h2>发起查询</h2>
@@ -53,4 +102,40 @@
       <p class="muted">还没有已发布的结果。</p>
     {% endif %}
   </section>
+{% endblock %}
+
+{% block scripts %}
+<script>
+  const stateText = {
+    active: "接收新查询（当前）",
+    draining: "等待读写结束",
+    residual: "残留暂存，需清理",
+    safe: "可卸载",
+    unavailable: "不可用"
+  };
+  const pollVolumes = async () => {
+    try {
+      const res = await fetch("/volumes/status", {headers: {"Accept": "application/json"}});
+      if (!res.ok) return;
+      const data = await res.json();
+      for (const v of data.volumes) {
+        const card = document.querySelector(`.volume[data-volume="${v.name}"]`);
+        if (!card) continue;
+        card.className = "volume " + v.state;
+        card.querySelector(".state").className = "state state-" + v.state;
+        card.querySelector(".state").textContent = stateText[v.state] || v.state;
+      }
+    } catch (err) { /* keep polling */ }
+    setTimeout(pollVolumes, 1500);
+  };
+  setTimeout(pollVolumes, 1200);
+  const switchForm = document.getElementById("switch-form");
+  if (switchForm) {
+    switchForm.addEventListener("submit", () => {
+      const btn = document.getElementById("switch-submit");
+      btn.disabled = true;
+      btn.textContent = "正在切换…";
+    });
+  }
+</script>
 {% endblock %}

@@ -60,6 +60,22 @@
     @keyframes slide { 0% { margin-left: -38%; } 100% { margin-left: 100%; } }
     .danger { color: var(--danger); font-weight: 700; }
     a { color: var(--accent); }
+    .volume {
+      background: #0e1526; border: 1px solid var(--line); border-radius: 9px;
+      padding: 14px 16px; margin-bottom: 12px;
+    }
+    .volume.active { border-color: var(--accent); }
+    .volume.draining { border-color: #c98a2b; }
+    .volume.residual, .volume.unavailable { border-color: #7d2b3b; }
+    .volume.safe { border-color: var(--ok); }
+    .volume-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+    .state { font-size: 13px; font-weight: 700; padding: 3px 10px; border-radius: 999px; white-space: nowrap; }
+    .state-active { background: #12314f; color: #9fd0ff; }
+    .state-draining { background: #33280f; color: #ffe2a0; }
+    .state-residual, .state-unavailable { background: #3a1520; color: #ffc2cc; }
+    .state-safe { background: #10291d; color: #a8f0c6; }
+    .volume-meta { margin: 10px 0 0; padding: 0; list-style: none; color: var(--muted); font-size: 13px; }
+    .volume-meta li { margin: 3px 0; }
   </style>
 </head>
 <body>

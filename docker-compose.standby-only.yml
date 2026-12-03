@@ -1,0 +1,31 @@
+# Acceptance-only compose file: after the web UI confirms the old working
+# volume (work-a) is "可卸载", bring the stack down and start this variant to
+# prove queries still work with ONLY the standby working volume mounted.
+#   docker compose -f docker-compose.standby-only.yml up -d
+services:
+  joinlog:
+    image: joinlog:local
+    container_name: joinlog
+    ports:
+      - "${JOINLOG_PORT:-8000}:8000"
+    environment:
+      JOINLOG_DATA_DIR: /data
+      # work-a is deliberately absent: it has been unmounted for maintenance.
+      JOINLOG_WORK_VOLUMES: /data/work-a:/data/work-b
+      JOINLOG_RESULTS_DIR: /data/results
+      JOINLOG_VOLUME_STATE: /data/results/.volume-state.json
+      PORT: "8000"
+      GUNICORN_WORKERS: "1"
+    volumes:
+      # Only the standby working volume and the results volume are mounted.
+      - joinlog-work-b:/data/work-b
+      - joinlog-results:/data/results
+    tmpfs:
+      - /tmp:size=64m
+    restart: unless-stopped
+
+volumes:
+  joinlog-work-b:
+    name: joinlog-work-b
+  joinlog-results:
+    name: joinlog-results

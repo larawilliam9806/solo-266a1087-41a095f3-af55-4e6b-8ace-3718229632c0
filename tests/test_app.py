@@ -109,10 +109,10 @@ def test_result_not_downloadable_until_complete_and_previous_survives_failure(cl
     assert again.status_code == 200
     assert again.data == first_bytes
 
-    # No temporary data is left behind.
+    # No temporary data is left behind on any working volume.
     data_root = client.app.config["PUBLISHED_DIR"].rsplit(os.sep, 1)[0]
-    runs = os.listdir(os.path.join(data_root, "runs"))
-    assert runs == []
+    for volume in client.app.config["WORK_VOLUMES"]:
+        assert os.listdir(volume.runs_dir) == []
 
 
 def test_upload_larger_than_temp_budget_is_refused(client):
@@ -120,8 +120,8 @@ def test_upload_larger_than_temp_budget_is_refused(client):
     res = upload_pair(client, big, "x,i,200\n", temp_mb="1")
     assert res.status_code == 507
     assert "临时盘空间不足" in res.get_data(as_text=True)
-    data_root = client.app.config["PUBLISHED_DIR"].rsplit(os.sep, 1)[0]
-    assert os.listdir(os.path.join(data_root, "runs")) == []
+    for volume in client.app.config["WORK_VOLUMES"]:
+        assert os.listdir(volume.runs_dir) == []
 
 
 def test_bad_input_reports_reason_and_keeps_previous(client):

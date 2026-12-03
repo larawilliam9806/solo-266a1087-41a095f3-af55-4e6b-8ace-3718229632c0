@@ -22,7 +22,9 @@ from flask import (
 from werkzeug.exceptions import RequestEntityTooLarge
 
 import joinlog
+import workvol
 from joinlog import Config, InputError, JoinEngine, TempSpaceExceeded, human_bytes
+from workvol import VolumeManager, WorkVolume
 
 DEFAULT_MEMORY_RECORDS = 100_000
 DEFAULT_TEMP_MB = 256
@@ -43,6 +45,7 @@ class RunState:
     temp_peak: int = 0
     temp_limit: int = 0
     memory_records: int = 0
+    volume_name: str = ""
     started: float = field(default_factory=time.time)
     finished: float | None = None
     lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
@@ -116,11 +119,11 @@ class RunRegistry:
         with self._lock:
             return self._active
 
-    def start(self) -> RunState | None:
+    def start(self, run_id: str) -> RunState | None:
         with self._lock:
             if self._active is not None and not self._active.done:
                 return None
-            run = RunState(id=uuid.uuid4().hex)
+            run = RunState(id=run_id)
             self._active = run
             return run
 
@@ -149,29 +152,65 @@ class RunRegistry:
 
 def create_app(data_root: str | None = None) -> Flask:
     data_root = data_root or os.environ.get("JOINLOG_DATA_DIR", "/data")
-    runs_dir = os.path.join(data_root, "runs")
-    published_dir = os.path.join(data_root, "results")
-    os.makedirs(runs_dir, exist_ok=True)
+    published_dir = os.environ.get("JOINLOG_RESULTS_DIR") or os.path.join(
+        data_root, "results"
+    )
+    state_path = os.environ.get("JOINLOG_VOLUME_STATE") or os.path.join(
+        published_dir, ".volume-state.json"
+    )
     os.makedirs(published_dir, exist_ok=True)
+
+    # Working volumes: two independent mounts by default.  Each keeps its own
+    # ``runs/`` subtree; the results volume (above) is separate and always
+    # mounted, so published downloads never depend on a working volume.
+    spec = os.environ.get("JOINLOG_WORK_VOLUMES")
+    if spec:
+        volumes = [
+            WorkVolume(
+                name="work-%d" % index,
+                label="工作卷%d" % (index + 1),
+                root=item.strip(),
+            )
+            for index, item in enumerate(spec.split(os.pathsep))
+            if item.strip()
+        ]
+    else:
+        # Single-volume layout (tests / local dev without volume switching).
+        volumes = [WorkVolume(name="work-0", label="工作卷", root=data_root)]
+    # Only prepare runs/ on volumes that are actually present; a missing
+    # mount point must stay missing so the probe can report it unavailable
+    # (and the startup fallback can pick another volume).
+    for volume in volumes:
+        if os.path.isdir(volume.root):
+            os.makedirs(volume.runs_dir, exist_ok=True)
+
+    manager = VolumeManager(volumes, state_path)
 
     app = Flask(__name__)
     app.config["MAX_CONTENT_LENGTH"] = HTTP_UPLOAD_CAP
     app.config["MAX_FORM_MEMORY_SIZE"] = 1 << 20
-    app.config["RUNS_DIR"] = runs_dir
     app.config["PUBLISHED_DIR"] = published_dir
+    app.config["WORK_VOLUMES"] = volumes
+    app.config["VOLUME_MANAGER"] = manager
     registry = RunRegistry(published_dir)
     app.extensions["registry"] = registry
+    app.extensions["volume_manager"] = manager
 
     @app.template_filter("filesize")
     def filesize(value) -> str:
         return human_bytes(int(value or 0))
 
     def render_index(error: str | None = None, status: int = 200,
-                     memory: object = None, temp_mb: object = None):
+                     memory: object = None, temp_mb: object = None,
+                     volume_message: str | None = None,
+                     volume_message_ok: bool = False):
         body = render_template(
             "index.html",
             published=registry.published(),
             active=registry.active(),
+            volumes=manager.status(),
+            volume_message=volume_message,
+            volume_message_ok=volume_message_ok,
             default_memory=DEFAULT_MEMORY_RECORDS if memory in (None, "") else memory,
             default_temp=DEFAULT_TEMP_MB if temp_mb in (None, "") else temp_mb,
             error=error,
@@ -182,8 +221,28 @@ def create_app(data_root: str | None = None) -> Flask:
     def index():
         return render_index()
 
+    @app.get("/volumes/status")
+    def volume_status():
+        return manager.status()
+
+    @app.post("/volumes/switch")
+    def switch_volume():
+        target = request.form.get("target") or None
+        ok, message = manager.switch(target)
+        status_code = 200 if ok else 409
+        return render_index(None, status_code,
+                            volume_message=message, volume_message_ok=ok)
+
     @app.post("/runs")
     def start_run():
+        # Reserve the run id and bind it to the active volume BEFORE touching
+        # request.form/request.files: Werkzeug parses (and therefore receives)
+        # the whole upload when those are first read, so the binding must
+        # already exist for a switch made mid-upload to keep the old volume in
+        # the "draining" state.
+        run_id = uuid.uuid4().hex
+        volume = manager.bind(run_id)
+
         memory_form = request.form.get("memory_records", "")
         temp_form = request.form.get("temp_mb", "")
         entry = request.files.get("entries")
@@ -192,13 +251,17 @@ def create_app(data_root: str | None = None) -> Flask:
             cfg = Config.from_form(memory_form, temp_form)
         except InputError as exc:
             _discard_upload_tempfiles(entry, upstream)
+            manager.release(run_id, volume.name)
             return render_index(str(exc), 400, memory_form, temp_form)
 
         if entry is None or upstream is None or not entry.filename or not upstream.filename:
             _discard_upload_tempfiles(entry, upstream)
+            manager.release(run_id, volume.name)
             return render_index("请同时选择入口文件和上游文件", 400, memory_form, temp_form)
 
-        run_dir = os.path.join(runs_dir, uuid.uuid4().hex)
+        # The run stays on the volume that was active when the upload was
+        # accepted; a later switch must not move it.
+        run_dir = os.path.join(volume.runs_dir, run_id)
         os.makedirs(run_dir, exist_ok=True)
         entry_path = os.path.join(run_dir, "entries.csv")
         upstream_path = os.path.join(run_dir, "upstream.csv")
@@ -212,23 +275,27 @@ def create_app(data_root: str | None = None) -> Flask:
         except TempSpaceExceeded as exc:
             _discard_upload_tempfiles(entry, upstream)
             shutil.rmtree(run_dir, ignore_errors=True)
+            manager.release(run_id, volume.name)
             return render_index("%s。本次暂存已清理，上一份结果仍可下载。" % exc, 507,
                                 memory_form, temp_form)
         except OSError as exc:
             _discard_upload_tempfiles(entry, upstream)
             shutil.rmtree(run_dir, ignore_errors=True)
+            manager.release(run_id, volume.name)
             return render_index("接收上传失败：%s" % exc, 500, memory_form, temp_form)
 
-        run = registry.start()
+        run = registry.start(run_id)
         if run is None:
             shutil.rmtree(run_dir, ignore_errors=True)
+            manager.release(run_id, volume.name)
             return render_index("已有查询正在执行，请等待它完成", 409, memory_form, temp_form)
         run.set(workdir=run_dir, temp_limit=cfg.temp_bytes,
-                memory_records=cfg.memory_records, phase="排队")
+                memory_records=cfg.memory_records, volume_name=volume.name,
+                phase="排队")
 
         threading.Thread(
             target=run_join,
-            args=(registry, run, cfg, entry_path, upstream_path),
+            args=(registry, manager, run, cfg, entry_path, upstream_path),
             daemon=True,
         ).start()
         return redirect(url_for("run_status", run_id=run.id))
@@ -324,8 +391,8 @@ def _remove_quiet(path: str) -> None:
         pass
 
 
-def run_join(registry: RunRegistry, run: RunState, cfg: Config,
-             entry_path: str, upstream_path: str) -> None:
+def run_join(registry: RunRegistry, manager: VolumeManager, run: RunState,
+             cfg: Config, entry_path: str, upstream_path: str) -> None:
     """Worker thread: join, render, then atomically publish."""
     engine: JoinEngine | None = None
     try:
@@ -400,8 +467,11 @@ def run_join(registry: RunRegistry, run: RunState, cfg: Config,
             engine.finish()
             engine.close()
         # Nothing in the run dir is needed any more: the result (on success)
-        # has already been moved out to the published directory.
+        # has already been moved out to the published directory.  If this
+        # removal fails the binding is still released, and the volume status
+        # scan reports the leftover run directory as "residual".
         shutil.rmtree(run.workdir, ignore_errors=True)
+        manager.release(run.id, run.volume_name)
 
 
 if __name__ == "__main__":  # pragma: no cover
